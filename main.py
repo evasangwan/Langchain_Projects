@@ -1,100 +1,133 @@
-from dotenv import load_dotenv 
+import os
+from operator import itemgetter
+
+from dotenv import load_dotenv
+from langchain_core.messages import HumanMessage
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnablePassthrough
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from langchain_pinecone import PineconeVectorStore
+
 load_dotenv()
 
-from langchain.tools import tool 
-from langchain.chat_models import init_chat_model
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
-from langsmith import traceable
+print("Initializing components...")
 
-MAX_ITERATIONS = 10
-MODEL = "qwen3:1.7b"
+embeddings = OpenAIEmbeddings()
+llm = ChatOpenAI()
 
-@tool 
-def get_product_price(product: str)-> float:
-    """Look up the price of a product in the catalog."""
-    print(f"  >>Executing get_product_price(product='{product}')")
-    prices = {"laptop": 1299.99, "headphones": 149.95, "keyboard":89.50}
-    return prices.get(product, 0)
+vectorstore = PineconeVectorStore(
+    index_name=os.environ["INDEX_NAME"], embedding=embeddings
+)
 
-@tool 
-def apply_discount(price:float, discount_tier:str)->float:
-    """Apply a discount tier to a price and return the final price.
-    Available tiers: bronze, silver, gold."""
-    print(f" >> Executing apply_discount(price={price}, discount_tier={discount_tier})")
-    discount_percentages= {"bronze":5, "silver": 12, "gold":23}
-    discount = discount_percentages.get(discount_tier,0)
-    return round(price *(1-discount/100), 2)
+retriever = vectorstore.as_retriever(search_kwargs={"k": 3})
 
-#Agent Loop 
+prompt_template = ChatPromptTemplate.from_template(
+    """Answer the question based only on the following context:
 
-@traceable(name="LangChain Agent Loop")
-def run_agent(question:str):
-    tools = [get_product_price, apply_discount]
-    tools_dict = {t.name: t for t in tools}
+{context}
 
-    llm = init_chat_model(f"ollama:{MODEL}", temperature=0)
-    llm_with_tools = llm.bind_tools(tools)
+Question: {question}
 
-    print(f"Question: {question}")
-    print("=" * 60)
+Provide a detailed answer:"""
+)
 
-    messages = [
-        SystemMessage(
-            content=(
-                "You are a helpful shopping assistant. "
-                "You have access to a product catalog tool "
-                "and a discount tool.\n\n"
-                "STRICT RULES — you must follow these exactly:\n"
-                "1. NEVER guess or assume any product price. "
-                "You MUST call get_product_price first to get the real price.\n"
-                "2. Only call apply_discount AFTER you have received "
-                "a price from get_product_price. Pass the exact price "
-                "returned by get_product_price — do NOT pass a made-up number.\n"
-                "3. NEVER calculate discounts yourself using math. "
-                "Always use the apply_discount tool.\n"
-                "4. If the user does not specify a discount tier, "
-                "ask them which tier to use — do NOT assume one."
-            )
-        ),
-        HumanMessage(content=question),
-    ]
 
-    for iteration in range(1, MAX_ITERATIONS + 1):
-        print(f"\n--- Iteration {iteration}---")
-        ai_message = llm_with_tools.invoke(messages)
-        tool_calls = ai_message.tool_calls
-        
-        #if no tool calls then it's the final ans
-        if not tool_calls:
-            print(f"\nFinal Answer: {ai_message.content}")
-            return ai_message.content
+def format_docs(docs):
+    """Format retrieved documents into a single string."""
+    return "\n\n".join(doc.page_content for doc in docs)
 
-        #process only first tool call- forcing one tool per iter
-        tool_call = tool_calls[0]
-        tool_name = tool_call.get("name")
-        tool_args = tool_call.get("args", {})
-        tool_call_id = tool_call.get("id")
 
-        print(f"[Tool Selected] {tool_name} with args: {tool_args}")
+# without LCEL
+# ===================
+def retrieval_chain_without_lcel(query: str):
+    """
+    Simple retrieval chain without LCEL.
+    Manually retrieves documents, formats them, and generates a response.
 
-        tool_to_use = tools_dict.get(tool_name)
-        if tool_to_use is None:
-            raise ValueError(f"Tool '{tool_name}' not found")
+    However, requires manual step-by-step execution, no built-in streaming support
+    No async support without additional code, harder to compose with other chains
+    And more verbose and error-prone
+    """
+    #retrieves the relevant documents
+    docs = retriever.invoke(query)
 
-        observation = tool_to_use.invoke(tool_args)
+    #formats documents into context string
+    context = format_docs(docs)
 
-        print(f"[Tool Result] {observation}")
+    #formats the prompt with context and question
+    messages = prompt_template.format_messages(context=context, question=query)
 
-        messages.append(ai_message)
-        messages.append(
-            ToolMessage(content=str(observation), tool_call_id=tool_call_id)
+    #invokes the LLM with the formatted messages
+    response = llm.invoke(messages)
+
+    #returns the content
+    return response.content
+
+
+# using LCEL (LangChain Expression Language) 
+# has built-in streaming: chain.stream() works out of the box,
+# built-in async: chain.ainvoke() and chain.astream() available,
+# batch processing: chain.batch() for multiple inputs,
+# ===========================================
+def create_retrieval_chain_with_lcel():
+    """
+    Create a retrieval chain using LCEL (LangChain Expression Language).
+    Returns a chain that can be invoked with {"question": "..."}
+
+    Easy to chain operations with pipe operator (|), better integration with LangChain's
+    type system, less code/more concise and readable, reusable (can be composed with other chains),
+    and supports better debugging.
+    """
+    retrieval_chain = (
+        RunnablePassthrough.assign(
+            context=itemgetter("question") | retriever | format_docs
         )
+        | prompt_template
+        | llm
+        | StrOutputParser()
+    )
+    return retrieval_chain
 
-    print("ERROR: Max iterations reached without a final answer")
-    return None
 
+if __name__ == "__main__":
+    print("Retrieving...")
 
-if __name__ =="__main__":
-    print("Hello LangChain Agent (.bind_tools)!")
-    print()
-    result = run_agent("What is the price of a laptop after applying the gold discount?")
+    # query
+    query = "what is Pinecone in machine learning?"
+
+    
+    # without RAG
+    # ==========================
+    print("IMPLEMENTATION 0: Raw LLM Invocation (No RAG)")
+    print("=" * 20)
+    result_raw = llm.invoke([HumanMessage(content=query)])
+    print("\nAnswer:")
+    print(result_raw.content)
+
+   
+    # first option: implementation without LCEL
+    # ==========================================
+    print("\n")
+    print("IMPLEMENTATION 1: Without LCEL")
+    print("=" * 20)
+    result_without_lcel = retrieval_chain_without_lcel(query)
+    print("\nAnswer:")
+    print(result_without_lcel)
+
+    # second option: implementation with LCEL 
+    # ========================================
+    print("IMPLEMENTATION 2: With LCEL")
+    print("=" * 70)
+    print("Why LCEL is better:")
+    print("- More concise and declarative")
+    print("- Built-in streaming: chain.stream()")
+    print("- Built-in async: chain.ainvoke()")
+    print("- Easy to compose with other chains")
+    print("- Better for production use")
+    print("=" * 70)
+
+    chain_with_lcel = create_retrieval_chain_with_lcel()
+    result_with_lcel = chain_with_lcel.invoke({"question": query})
+    print("\nAnswer:")
+    print(result_with_lcel)
